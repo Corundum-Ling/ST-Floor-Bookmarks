@@ -30,6 +30,101 @@
     100% { box-shadow: inset 0 0 0 3px rgba(245, 197, 66, 0); }
 }
 
+/* ══════ 收藏夹快捷入口 ══════ */
+.fb-shortcut-layer {
+    position: fixed;
+    inset: 0 auto auto 0;
+    z-index: 2000;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+        env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    pointer-events: none;
+}
+
+.fb-shortcut-layer-active {
+    z-index: 30001;
+}
+
+.fb-shortcut-face,
+#fb-panel {
+    background: var(--SmartThemeBlurTintColor, #1e1e1e);
+    color: var(--SmartThemeBodyColor, #ddd);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 8px;
+    backdrop-filter: blur(10px);
+}
+
+.fb-shortcut {
+    position: absolute;
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    overflow: hidden;
+    clip-path: var(--fb-shortcut-clip, none);
+    cursor: grab;
+    pointer-events: auto;
+    touch-action: none;
+    user-select: none;
+}
+
+.fb-shortcut-face {
+    position: absolute;
+    inset: 3px;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .3);
+    font-size: 13px;
+    transform: translateX(var(--fb-shortcut-slide, 0px));
+    pointer-events: none;
+}
+
+.fb-shortcut-face i { transform: translateX(var(--fb-shortcut-icon-slide, 0px)); }
+
+.fb-shortcut[data-dock="left"] {
+    --fb-shortcut-slide: -16px;
+    --fb-shortcut-icon-slide: 6px;
+    --fb-shortcut-clip: inset(0 15px 0 0);
+}
+
+.fb-shortcut[data-dock="right"] {
+    --fb-shortcut-slide: 16px;
+    --fb-shortcut-icon-slide: -6px;
+    --fb-shortcut-clip: inset(0 0 0 15px);
+}
+
+.fb-shortcut:is(:focus-visible, :active, .fb-shortcut-dragging) {
+    --fb-shortcut-slide: 0px;
+    --fb-shortcut-icon-slide: 0px;
+    --fb-shortcut-clip: none;
+}
+
+@media (hover: hover) {
+    .fb-shortcut:hover {
+        --fb-shortcut-slide: 0px;
+        --fb-shortcut-icon-slide: 0px;
+        --fb-shortcut-clip: none;
+    }
+
+    .fb-shortcut:hover .fb-shortcut-face {
+        background-color: color-mix(in srgb, var(--SmartThemeBlurTintColor, #1e1e1e), var(--SmartThemeBodyColor, #ddd) 11%);
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .fb-shortcut-face,
+    .fb-shortcut-face i { transition: transform .15s ease-out; }
+}
+
+.fb-shortcut[aria-expanded="true"] .fb-shortcut-face {
+    color: var(--SmartThemeQuoteColor, #f5c542);
+    border-color: currentColor;
+}
+.fb-shortcut.fb-shortcut-dragging { cursor: grabbing; }
+.fb-shortcut:focus-visible { outline: 2px solid var(--SmartThemeBodyColor, #ddd); outline-offset: -2px; }
+.fb-pin:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
 /* ══════ 面板 ══════ */
 #fb-panel {
     position: fixed;
@@ -42,12 +137,7 @@
     display: none;
     flex-direction: column;
     z-index: 30000;
-    background: var(--SmartThemeBlurTintColor, #1e1e1e);
-    color: var(--SmartThemeBodyColor, #ddd);
-    border: 1px solid var(--SmartThemeBorderColor, #444);
-    border-radius: 8px;
     box-shadow: 0 8px 32px rgba(0, 0, 0, .5);
-    backdrop-filter: blur(10px);
     font-size: 14px;
     min-width: 240px;
     min-height: 160px;
@@ -106,6 +196,25 @@
 }
 
 .fb-btn:hover { opacity: 1; }
+
+.fb-pin:not([hidden]) {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    margin: -5px -3px;
+    padding: 0;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.fb-pin[aria-pressed="true"] {
+    color: var(--SmartThemeQuoteColor, #f5c542);
+    opacity: 1;
+}
 
 /* ── 主体 ── */
 .fb-body {
@@ -638,12 +747,16 @@
 /* ══════ 移动端适配 ══════ */
 
 @media (max-width: 600px) {
+    .fb-shortcut,
+    .fb-shortcut-face,
+    #fb-panel {
+        border-radius: 10px;
+    }
+
     #fb-panel {
         width: calc(100vw - 12px) !important;
         max-width: calc(100vw - 12px) !important;
         min-width: 0;
-        /* 移动端默认贴近底部，便于拇指操作 */
-        border-radius: 10px;
     }
 
     .fb-filters {

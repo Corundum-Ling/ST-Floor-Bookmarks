@@ -6,9 +6,9 @@
   "js": "index.js",
   "css": "style.css",
   "author": "CorunLing",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "homePage": "",
   "auto_update": true,
   "github_url": "https://github.com/Corundum-Ling/ST-Floor-Bookmarks",
-  "description": "收藏指定楼层的聊天记录，支持回看、跳转、Markdown 与 PNG 长图导出、复制、标题标签和划重点；图片导出支持预览、版式与说明项选择。"
+  "description": "收藏指定楼层的聊天记录，支持悬浮书签、回看、跳转、Markdown 与 PNG 长图导出、复制、标题标签和划重点。图片导出支持预览、版式与说明项选择。"
 }

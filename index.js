@@ -53,6 +53,7 @@ const CTX_TIMEOUT_MS = 30000;
 
 // ── 运行时状态 ────────────────────────────────────
 let panelEl = null;
+let shortcut = null;
 let indexCache = null;      // { version, items: [] }
 let writeQueue = Promise.resolve();
 let ctxReady = false;
@@ -648,6 +649,9 @@ function buildPanel() {
             <i class="fa-solid fa-bookmark"></i>
             <span>楼层书签</span>
             <span class="fb-count"></span>
+            <button type="button" class="fb-btn fb-pin" aria-label="显示悬浮书签" aria-pressed="false" title="显示悬浮书签" hidden>
+                <i class="fa-solid fa-thumbtack" aria-hidden="true"></i>
+            </button>
             <i class="fa-solid fa-arrows-rotate fb-btn fb-reload" title="重新载入"></i>
             <i class="fa-solid fa-window-minimize fb-btn fb-collapse" title="折叠/展开"></i>
             <i class="fa-solid fa-xmark fb-btn fb-close" title="关闭"></i>
@@ -670,13 +674,16 @@ function buildPanel() {
         <div class="fb-resize fb-resize-sw" title="调整大小"></div>`;
 
     document.body.appendChild(panelEl);
+    shortcut = buildShortcut();
 
     panelEl.querySelector('.fb-close').addEventListener('click', () =>
-        panelEl.classList.remove('fb-show'));
+        setPanelVisible(false));
 
     panelEl.querySelector('.fb-collapse').addEventListener('click', () => {
         panelEl.classList.toggle('fb-collapsed');
-        savePanelGeometry();
+        savePanelGeometry({ collapsed: panelEl.classList.contains('fb-collapsed') });
+        fitPanelToViewport();
+        shortcut?.update();
     });
 
     panelEl.querySelector('.fb-reload').addEventListener('click', async () => {
@@ -699,58 +706,240 @@ function buildPanel() {
     renderPanel();
 }
 
+function setPanelVisible(visible) {
+    const restoreFocus = !visible && panelEl.contains(document.activeElement);
+    panelEl.classList.toggle('fb-show', visible);
+
+    if (visible) {
+        injectAll();
+        refreshStars();
+        renderPanel();
+        fitPanelToViewport();
+    }
+    shortcut?.update();
+    if (restoreFocus && shortcut?.button.offsetWidth) {
+        shortcut.button.focus({ preventScroll: true });
+    }
+}
+
+function buildShortcut() {
+    const composer = document.getElementById('form_sheld');
+    if (!composer) return null;
+    const toolbar = document.getElementById('top-settings-holder');
+
+    const pinnedKey = `${PLUGIN}_shortcutPinned`;
+    const positionKey = `${PLUGIN}_shortcutPosition`;
+    let pinned = false;
+    let position = null;
+    try {
+        pinned = localStorage.getItem(pinnedKey) === 'true';
+        const saved = JSON.parse(localStorage.getItem(positionKey) || 'null');
+        if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+            const dock = ['left', 'right', 'free'].includes(saved.dock) ? saved.dock : null;
+            position = { x: saved.x, y: saved.y, dock };
+        }
+    } catch { /* 浏览器存储不可用或坐标无效 */ }
+
+    const layer = document.createElement('div');
+    layer.className = 'fb-shortcut-layer';
+    layer.innerHTML = `
+        <button type="button" class="fb-shortcut" aria-controls="fb-panel">
+            <span class="fb-shortcut-face" aria-hidden="true"><i class="fa-solid fa-bookmark"></i></span>
+        </button>`;
+    const button = layer.firstElementChild;
+    document.body.appendChild(layer);
+
+    function place(dragTarget) {
+        const width = button.offsetWidth;
+        const height = button.offsetHeight;
+        if (!width || !height) return null;
+
+        const viewport = window.visualViewport;
+        const left = viewport?.offsetLeft ?? 0;
+        const top = viewport?.offsetTop ?? 0;
+        const right = left + (viewport?.width ?? window.innerWidth);
+        const bottom = top + (viewport?.height ?? window.innerHeight);
+        const composerRect = composer.getBoundingClientRect();
+        const toolbarRect = toolbar?.getBoundingClientRect();
+        const safe = getComputedStyle(layer);
+        const minX = left + parseFloat(safe.paddingLeft);
+        const maxX = Math.max(minX, right - width - parseFloat(safe.paddingRight));
+        const viewportTop = top + Math.max(8, parseFloat(safe.paddingTop));
+        const viewportBottom = bottom - Math.max(8, parseFloat(safe.paddingBottom));
+        const visibleTop = Math.max(viewportTop, toolbarRect?.height ? toolbarRect.bottom + 6 : viewportTop);
+        const minY = Math.min(visibleTop, Math.max(viewportTop, viewportBottom - height));
+        const visibleBottom = Math.min(viewportBottom, composerRect.height ? composerRect.top - 6 : viewportBottom);
+        const maxY = Math.max(minY, visibleBottom - height);
+
+        const target = dragTarget ?? position ?? { x: maxX, y: minY + (maxY - minY) * .84, dock: 'right' };
+        let x = Math.min(maxX, Math.max(minX, target.x));
+        const y = Math.min(maxY, Math.max(minY, target.y));
+        const snap = Math.min(36, (maxX - minX) / 3);
+        const dock = target.dock ?? (x - minX <= snap ? 'left' : maxX - x <= snap ? 'right' : 'free');
+        if (!dragTarget && dock === 'left') x = minX;
+        if (!dragTarget && dock === 'right') x = maxX;
+
+        const origin = layer.getBoundingClientRect();
+        button.dataset.dock = dragTarget ? 'free' : dock;
+        button.style.left = `${x - origin.left}px`;
+        button.style.top = `${y - origin.top}px`;
+        return { x, y, dock };
+    }
+
+    function panelExpanded() {
+        return panelEl.classList.contains('fb-show') && !panelEl.classList.contains('fb-collapsed');
+    }
+
+    function update() {
+        const expanded = panelExpanded();
+        const label = expanded ? '收起楼层书签' : '打开楼层书签';
+        layer.hidden = !pinned;
+        layer.classList.toggle('fb-shortcut-layer-active', panelEl.classList.contains('fb-show'));
+        button.setAttribute('aria-label', label);
+        button.setAttribute('aria-expanded', String(expanded));
+        if (pinned) place();
+    }
+
+    const pin = panelEl.querySelector('.fb-pin');
+    pin.hidden = false;
+    pin.setAttribute('aria-pressed', String(pinned));
+    pin.addEventListener('click', () => {
+        pinned = !pinned;
+        pin.setAttribute('aria-pressed', String(pinned));
+        try { localStorage.setItem(pinnedKey, String(pinned)); } catch { /* 本次页面仍可固定 */ }
+        update();
+    });
+
+    const isClick = makeShortcutDraggable(button, place, target => {
+        if (target) {
+            position = target;
+            try { localStorage.setItem(positionKey, JSON.stringify(position)); } catch { /* 本次页面仍保留位置 */ }
+        }
+        place();
+    });
+    button.addEventListener('click', event => {
+        if (!isClick(event)) return;
+        if (panelExpanded()) {
+            setPanelVisible(false);
+            return;
+        }
+        const wasCollapsed = panelEl.classList.contains('fb-collapsed');
+        panelEl.classList.remove('fb-collapsed');
+        setPanelVisible(true);
+        if (wasCollapsed) savePanelGeometry({ collapsed: false });
+        button.focus({ preventScroll: true });
+    });
+
+    const reposition = () => {
+        if (!button.classList.contains('fb-shortcut-dragging')) place();
+    };
+    const sizeObserver = new ResizeObserver(reposition);
+    for (const element of [composer, toolbar, button]) {
+        if (element) sizeObserver.observe(element);
+    }
+    const positionObserver = new MutationObserver(reposition);
+    positionObserver.observe(composer.parentElement, { attributeFilter: ['style'] });
+    window.addEventListener('resize', reposition);
+    window.visualViewport?.addEventListener('resize', reposition);
+    window.visualViewport?.addEventListener('scroll', reposition);
+    update();
+    return { button, update };
+}
+
+function makeShortcutDraggable(button, place, finish) {
+    let drag = null;
+    let suppressClick = false;
+
+    button.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0 || drag) return;
+        const rect = button.getBoundingClientRect();
+        drag = {
+            id: event.pointerId,
+            x: event.clientX,
+            y: event.clientY,
+            left: rect.left,
+            top: rect.top,
+            moved: false,
+            position: null,
+        };
+        suppressClick = false;
+        button.setPointerCapture(event.pointerId);
+    });
+
+    function move(event) {
+        if (event.pointerId !== drag?.id) return;
+        const dx = event.clientX - drag.x;
+        const dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+
+        drag.moved = true;
+        button.classList.add('fb-shortcut-dragging');
+        drag.position = place({ x: drag.left + dx, y: drag.top + dy });
+    }
+
+    function end(event) {
+        if (event.pointerId !== drag?.id) return;
+        const released = event.type === 'pointerup';
+        if (released) move(event);
+        suppressClick = drag.moved || !released;
+        const target = released ? drag.position : null;
+        const wasDragging = drag.moved;
+        drag = null;
+        button.classList.remove('fb-shortcut-dragging');
+        if (wasDragging) finish(target);
+    }
+
+    button.addEventListener('pointermove', move);
+    button.addEventListener('pointerup', end);
+    button.addEventListener('pointercancel', end);
+    button.addEventListener('lostpointercapture', end);
+    // 键盘激活没有指针点击次数，拖过一次后仍可用 Enter 或空格打开。
+    return event => event.detail === 0 || !suppressClick;
+}
+
 // ── 面板几何：位置/尺寸持久化 ─────────────────────
 // 存在 localStorage（是设备相关的 UI 状态，不该跟聊天数据走）
 
 const GEOM_KEY = `${PLUGIN}_panelGeom`;
+let panelGeometry = {};
 
-function savePanelGeometry() {
-    if (!panelEl) return;
-    const r = panelEl.getBoundingClientRect();
+function savePanelGeometry(changes) {
+    Object.assign(panelGeometry, changes);
     try {
-        localStorage.setItem(GEOM_KEY, JSON.stringify({
-            left: Math.round(r.left),
-            top: Math.round(r.top),
-            width: Math.round(r.width),
-            height: Math.round(r.height),
-            collapsed: panelEl.classList.contains('fb-collapsed'),
-        }));
+        localStorage.setItem(GEOM_KEY, JSON.stringify(panelGeometry));
     } catch { /* 隐私模式下 localStorage 可能不可用 */ }
 }
 
-function restorePanelGeometry() {
-    if (!panelEl) return;
-    let g = null;
-    try { g = JSON.parse(localStorage.getItem(GEOM_KEY) || 'null'); } catch { /* ignore */ }
-
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    if (!g) {
-        // 默认：右上角，但小屏上占满大部分宽度
-        const w = Math.min(420, vw - 24);
-        panelEl.style.width = `${w}px`;
-        panelEl.style.height = '';
-        panelEl.style.left = `${Math.max(8, vw - w - 16)}px`;
-        panelEl.style.top = '60px';
-        return;
+function saveChangedPanelBounds(before, fields) {
+    const after = panelEl.getBoundingClientRect();
+    const changes = {};
+    for (const field of fields) {
+        const value = Math.round(after[field]);
+        if (value !== Math.round(before[field])) changes[field] = value;
     }
+    if (Object.keys(changes).length) savePanelGeometry(changes);
+}
 
-    // 夹回视口内（窗口变小、换设备、或上次拖到边缘后可能跑出可视区）
-    const w = Math.min(Math.max(240, g.width || 420), vw - 8);
-    const h = g.height ? Math.min(Math.max(160, g.height), vh - 8) : null;
+function restorePanelGeometry() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(GEOM_KEY) || 'null');
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) panelGeometry = saved;
+    } catch { /* 存储不可用或布局已损坏 */ }
+    panelEl.classList.toggle('fb-collapsed', !!panelGeometry.collapsed);
+}
 
-    // 面板完整可见：left/top 上限是 视口 - 面板尺寸
-    const maxLeft = Math.max(0, vw - w);
-    const maxTop = Math.max(0, vh - (h || Math.min(vh, 400)));
-    const left = Math.min(Math.max(0, g.left ?? (vw - w - 16)), maxLeft);
-    const top = Math.min(Math.max(0, g.top ?? 60), maxTop);
-
-    panelEl.style.width = `${w}px`;
-    if (h) panelEl.style.height = `${h}px`;
+// 每次从用户布局出发，响应式尺寸由 CSS 约束，显示坐标只写到当前面板。
+function fitPanelToViewport() {
+    const { width, height, left: preferredLeft, top: preferredTop } = panelGeometry;
+    panelEl.style.width = `${Number.isFinite(width) ? Math.max(240, width) : 420}px`;
+    panelEl.style.height = Number.isFinite(height) && height > 0 ? `${Math.max(160, height)}px` : '';
+    const rect = panelEl.getBoundingClientRect();
+    const maxLeft = window.innerWidth - rect.width;
+    const maxTop = window.innerHeight - rect.height;
+    const left = Math.max(0, Math.min(preferredLeft ?? Math.max(8, maxLeft - 16), maxLeft));
+    const top = Math.max(0, Math.min(preferredTop ?? 60, maxTop));
     panelEl.style.left = `${left}px`;
     panelEl.style.top = `${top}px`;
-    panelEl.classList.toggle('fb-collapsed', !!g.collapsed);
 }
 
 // ── 拖动 ──────────────────────────────────────────
@@ -813,7 +1002,7 @@ function makeDraggable(panel) {
         dragging = false;
         panel.classList.remove('fb-dragging');
         handle.releasePointerCapture?.(e.pointerId);
-        savePanelGeometry();
+        saveChangedPanelBounds({ left: startLeft, top: startTop }, ['left', 'top']);
     };
 
     handle.addEventListener('pointerdown', onDown);
@@ -918,10 +1107,15 @@ function makeResizable(panel, handlesSet) {
 
     const onUp = e => {
         if (!resizing) return;
+        const direction = resizing;
         resizing = null;
         panel.classList.remove('fb-resizing');
         e.target.releasePointerCapture?.(e.pointerId);
-        savePanelGeometry();
+        const fields = [];
+        if (direction !== 'b') fields.push('width');
+        if (direction === 'l' || direction === 'sw') fields.push('left');
+        if (direction !== 'r' && direction !== 'l') fields.push('height');
+        saveChangedPanelBounds(startRect, fields);
     };
 
     for (const h of handles) {
@@ -2365,7 +2559,7 @@ async function init() {
     document.addEventListener('keydown', e => {
         if (e.key !== 'Escape') return;
         if (viewerEl?.classList.contains('fbv-show')) { closeViewer(); return; }
-        panelEl?.classList.remove('fb-show');
+        setPanelVisible(false);
     });
 
     // 窗口尺寸变化时把面板夹回视口内
@@ -2373,33 +2567,8 @@ async function init() {
         // 查看器跟着重算（否则旋转屏幕/改窗口大小后会错位）
         if (viewerEl?.classList.contains('fbv-show')) placeViewer();
 
-        if (!panelEl?.classList.contains('fb-show')) return;
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const w = panelEl.offsetWidth;
-        const h = panelEl.offsetHeight;
-        const r = panelEl.getBoundingClientRect();
-
-        let changed = false;
-        let left = r.left;
-        let top = r.top;
-
-        if (w > vw - 8) { panelEl.style.width = `${Math.max(240, vw - 8)}px`; changed = true; }
-        if (h > vh - 8) { panelEl.style.height = `${Math.max(160, vh - 8)}px`; changed = true; }
-
-        const maxLeft = Math.max(0, vw - panelEl.offsetWidth);
-        const maxTop = Math.max(0, vh - panelEl.offsetHeight);
-
-        if (left > maxLeft) { left = maxLeft; changed = true; }
-        if (left < 0) { left = 0; changed = true; }
-        if (top > maxTop) { top = maxTop; changed = true; }
-        if (top < 0) { top = 0; changed = true; }
-
-        if (changed) {
-            panelEl.style.left = `${left}px`;
-            panelEl.style.top = `${top}px`;
-            savePanelGeometry();
-        }
+        if (panelEl.classList.contains('fb-show') &&
+            !panelEl.matches('.fb-dragging, .fb-resizing')) fitPanelToViewport();
     }, 200));
 
     // ── 等 APP_READY ──
@@ -2455,15 +2624,7 @@ async function init() {
         const item = document.createElement('div');
         item.className = 'list-group-item flex-container flexGap5 interactable';
         item.innerHTML = '<i class="fa-solid fa-bookmark"></i><span>楼层书签</span>';
-        item.addEventListener('click', () => {
-            panelEl?.classList.toggle('fb-show');
-            if (panelEl?.classList.contains('fb-show')) {
-                // 打开面板时才补扫一次（用户主动行为，安全）
-                injectAll();
-                refreshStars();
-                renderPanel();
-            }
-        });
+        item.addEventListener('click', () => setPanelVisible(!panelEl.classList.contains('fb-show')));
         menu.appendChild(item);
     }
 
