@@ -55,6 +55,7 @@ const CTX_TIMEOUT_MS = 30000;
 let panelEl = null;
 let shortcut = null;
 let indexCache = null;      // { version, items: [] }
+let initialIndexReadFailed = false;
 let writeQueue = Promise.resolve();
 let ctxReady = false;
 
@@ -201,11 +202,12 @@ async function loadIndex(force = false) {
     const next = result.missing ? emptyIndex() : normalizeIndex(result.value);
     if (!next) throw new Error('索引文件结构损坏，已中止以免覆盖');
     indexCache = next;
+    initialIndexReadFailed = false;
     return indexCache;
 }
 
-function saveIndex() {
-    return uploadJson(INDEX_FILE, indexCache);
+function saveIndex(index = indexCache) {
+    return uploadJson(INDEX_FILE, index);
 }
 
 function fileOf(id) {
@@ -469,7 +471,7 @@ function isBookmarked(chatId, floor, swipeId) {
     return findItem(items, chatId, floor, swipeId) >= 0;
 }
 
-async function toggleBookmark(mesid, btn) {
+async function updateFloorBookmark(mesid, { toggle = false } = {}) {
     const chat = currentChat();
     if (!chat || !chat.chatId) {
         toastr?.warning?.('当前没有打开的聊天');
@@ -483,21 +485,18 @@ async function toggleBookmark(mesid, btn) {
     }
 
     try {
-        await loadIndex();
-        const idx = findItem(indexCache.items, chat.chatId, mesid, snap.swipeId);
-
-        if (idx >= 0) {
-            // ── 取消收藏 ──
-            const removed = indexCache.items[idx];
-            await enqueue(async () => {
-                await deleteFile(fileOf(removed.id));
-                indexCache.items.splice(idx, 1);
+        const action = await enqueue(async () => {
+            // QR 首次保存前重试失败的索引读取，避免把临时的空面板当成真实索引。
+            const index = await loadIndex(!toggle && initialIndexReadFailed);
+            const idx = findItem(index.items, chat.chatId, mesid, snap.swipeId);
+            if (idx >= 0) {
+                if (!toggle) return 'existing';
+                await deleteFile(fileOf(index.items[idx].id));
+                index.items.splice(idx, 1);
                 await saveIndex();
-            });
-            btn?.classList.remove('fb-on');
-            toastr?.info?.(`已取消收藏第 ${mesid + 1} 层`);
-        } else {
-            // ── 新增收藏 ──
+                return 'removed';
+            }
+
             const id = globalThis.crypto?.randomUUID?.() ||
                 `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
 
@@ -518,20 +517,57 @@ async function toggleBookmark(mesid, btn) {
                 tags: [],
             };
 
-            await enqueue(async () => {
-                await uploadJson(fileOf(id), { ...meta, html: snap.html });
-                indexCache.items.push(meta);
-                await saveIndex();
-            });
+            await uploadJson(fileOf(id), { ...meta, html: snap.html });
+            await saveIndex({ ...index, items: [...index.items, meta] });
+            index.items.push(meta);
+            return 'added';
+        });
 
-            btn?.classList.add('fb-on');
-            toastr?.success?.(`已收藏第 ${mesid + 1} 层`);
+        if (action === 'existing') {
+            toastr?.info?.(`第 ${mesid + 1} 层的当前版本已收藏`);
+            return;
         }
 
+        const star = document.querySelector(`#chat > .mes[mesid="${mesid}"] .fb-star`);
+        if (star) syncStar(star, mesid);
         renderPanel();
+        if (action === 'added') toastr?.success?.(`已收藏第 ${mesid + 1} 层`);
+        else toastr?.info?.(`已取消收藏第 ${mesid + 1} 层`);
     } catch (e) {
         console.error(`[${PLUGIN}]`, e);
         toastr?.error?.(`操作失败: ${e.message}`);
+    }
+}
+
+async function saveLatestReply() {
+    if (!currentChat()?.chatId) {
+        toastr?.warning?.('当前没有打开的聊天');
+        return '';
+    }
+    if (document.getElementById('mes_stop')?.getClientRects().length) {
+        toastr?.info?.('回复生成中，请等生成结束后再收藏');
+        return '';
+    }
+
+    const messages = ctx()?.chat ?? [];
+    const mesid = messages.findLastIndex(message =>
+        message && !message.is_user && !message.is_system && message.extra?.type !== 'narrator'
+    );
+    if (mesid < 0) toastr?.info?.('当前聊天还没有 AI 回复');
+    else await updateFloorBookmark(mesid);
+    return '';
+}
+
+function registerBookmarkCommand(c) {
+    const { SlashCommand, SlashCommandParser } = c;
+    const name = 'fb-save';
+    const helpString = '收藏当前聊天中最新一条 AI 回复的当前版本。重复运行时保留已有收藏。';
+    if (SlashCommand?.fromProps && SlashCommandParser?.addCommandObject) {
+        SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+            name, callback: saveLatestReply, helpString,
+        }));
+    } else {
+        c.registerSlashCommand?.(name, saveLatestReply, [], helpString);
     }
 }
 
@@ -577,7 +613,7 @@ function injectOne(mesEl) {
     btn.addEventListener('click', e => {
         e.stopPropagation();
         e.preventDefault();
-        toggleBookmark(Number(btn.dataset.mesid), btn);
+        updateFloorBookmark(Number(btn.dataset.mesid), { toggle: true });
     });
 
     holder.appendChild(btn);
@@ -688,7 +724,7 @@ function buildPanel() {
 
     panelEl.querySelector('.fb-reload').addEventListener('click', async () => {
         try {
-            await loadIndex(true);
+            await enqueue(() => loadIndex(true));
             renderPanel();
             refreshStars();
             toastr?.info?.('已重新载入');
@@ -2550,6 +2586,7 @@ async function init() {
         console.error(`[${PLUGIN}] 载入索引失败:`, e);
         toastr?.error?.('楼层书签: 载入失败，请检查控制台');
         indexCache = emptyIndex();
+        initialIndexReadFailed = true;
     }
 
     buildPanel();
@@ -2575,6 +2612,8 @@ async function init() {
     // 不立刻动 DOM：此时聊天可能还没加载完，过早注入会参与 ST 的加载窗口。
     // 若 APP_READY 早已发过（插件后装/热重载），用超时兜底，避免永远等不到。
     const appReady = await waitForAppReady(c);
+
+    registerBookmarkCommand(c);
 
     // 首次补扫：此时聊天已就绪
     injectAll();
@@ -2633,7 +2672,7 @@ async function init() {
     // 调试接口
     window.__fb = {
         items: () => indexCache?.items ?? [],
-        reload: async () => { await loadIndex(true); renderPanel(); injectAll(); refreshStars(); },
+        reload: async () => { await enqueue(() => loadIndex(true)); renderPanel(); injectAll(); refreshStars(); },
         files: () => [INDEX_FILE, ...(indexCache?.items ?? []).map(i => fileOf(i.id))],
         // 性能诊断：打开一个大聊天后看 scans / injected 两个数字
         stats: () => ({ ...stats, domMes: document.querySelectorAll('#chat > .mes[mesid]').length }),
