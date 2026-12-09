@@ -30,6 +30,16 @@ const MAX_TITLE_LEN = 60;
 const MAX_TAGS = 5;
 const MAX_TAG_LEN = 20;
 
+const ITEM_SORT_MODES = {
+    'floor-asc': { label: '楼层从低到高', compare: (a, b) => a.floor - b.floor },
+    'floor-desc': { label: '楼层从高到低', compare: (a, b) => b.floor - a.floor },
+    'time-desc': { label: '最新收藏在前', compare: (a, b) => b.ts - a.ts },
+    'time-asc': { label: '最早收藏在前', compare: (a, b) => a.ts - b.ts },
+    custom: { label: '自定义顺序', compare: (a, b) => (a.manualRank ?? a.floor) - (b.manualRank ?? b.floor) },
+};
+const DEFAULT_ITEM_SORT = 'floor-asc';
+const ITEM_SORT_KEY = PLUGIN + '_itemSort';
+
 // 划重点的样式表。键名会写进 fb-<id>.json 的 marks[].k，改键名要兼容旧数据。
 // 首字母是「族」：h 底色 / f 字色 / u 线型。同族互斥 —— 一段文字同族只能有一种样式。
 const MARK_KINDS = {
@@ -58,6 +68,7 @@ let indexCache = null;      // { version, items: [] }
 let initialIndexReadFailed = false;
 let writeQueue = Promise.resolve();
 let ctxReady = false;
+let cancelItemDrag = () => false;
 
 // 面板里被用户折叠起来的聊天（存 chatId）。只活在内存里：
 // 要解决的是「收藏多的时候翻不动」，重开面板恢复展开不算问题。
@@ -190,6 +201,7 @@ function normalizeIndex(raw) {
             sender: String(i.sender || ''),
             preview: String(i.preview || ''),
             ts: Number(i.ts) || 0,
+            ...(Number.isSafeInteger(i.manualRank) ? { manualRank: i.manualRank } : {}),
             title: String(i.title || '').trim().slice(0, MAX_TITLE_LEN),
             tags: normTags(i.tags),
         })),
@@ -517,9 +529,12 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
                 tags: [],
             };
 
+            // 旧书签没有手动位置，从楼层号起排。新书签排在现有位置之前。
+            const manualRank = index.items.reduce((min, item) => Math.min(min, item.manualRank ?? 0), 0) - 1;
+            const item = { ...meta, manualRank };
             await uploadJson(fileOf(id), { ...meta, html: snap.html });
-            await saveIndex({ ...index, items: [...index.items, meta] });
-            index.items.push(meta);
+            await saveIndex({ ...index, items: [...index.items, item] });
+            index.items.push(item);
             return 'added';
         });
 
@@ -700,6 +715,12 @@ function buildPanel() {
                     <option value="current">只看当前聊天</option>
                     <option value="other">只看其他聊天</option>
                 </select>
+                <label class="fb-sort-control text_pole">
+                    <span aria-hidden="true">排序 <i class="fa-solid fa-chevron-down"></i></span>
+                    <select class="fb-sort" aria-label="书签排序">
+                        ${Object.entries(ITEM_SORT_MODES).map(([value, mode]) => `<option value="${value}">${mode.label}</option>`).join('')}
+                    </select>
+                </label>
             </div>
             <div class="fb-list"></div>
         </div>
@@ -716,6 +737,7 @@ function buildPanel() {
         setPanelVisible(false));
 
     panelEl.querySelector('.fb-collapse').addEventListener('click', () => {
+        cancelItemDrag();
         panelEl.classList.toggle('fb-collapsed');
         savePanelGeometry({ collapsed: panelEl.classList.contains('fb-collapsed') });
         fitPanelToViewport();
@@ -733,8 +755,27 @@ function buildPanel() {
         }
     });
 
-    panelEl.querySelector('.fb-search').addEventListener('input', debounce(renderPanel, 150));
+    const search = panelEl.querySelector('.fb-search');
+    search.addEventListener('input', cancelItemDrag);
+    search.addEventListener('input', debounce(renderPanel, 150));
     panelEl.querySelector('.fb-filter').addEventListener('change', renderPanel);
+    const sort = panelEl.querySelector('.fb-sort');
+    try {
+        const savedMode = localStorage.getItem(ITEM_SORT_KEY);
+        if (Object.hasOwn(ITEM_SORT_MODES, savedMode)) sort.value = savedMode;
+    } catch { /* 禁用本地存储时仍可切换排序 */ }
+    const markSelectedSort = () => {
+        for (const option of sort.options) {
+            option.textContent = (option.selected ? '✓ ' : '') + ITEM_SORT_MODES[option.value].label;
+        }
+    };
+    markSelectedSort();
+    sort.addEventListener('change', () => {
+        markSelectedSort();
+        try { localStorage.setItem(ITEM_SORT_KEY, sort.value); } catch { /* ignore */ }
+        renderPanel();
+    });
+    cancelItemDrag = bindItemReorder(panelEl.querySelector('.fb-list'), sort, search);
 
     makeDraggable(panelEl);
     makeResizable(panelEl, new Set(['.fb-resize']));
@@ -744,6 +785,7 @@ function buildPanel() {
 
 function setPanelVisible(visible) {
     const restoreFocus = !visible && panelEl.contains(document.activeElement);
+    if (!visible) cancelItemDrag();
     panelEl.classList.toggle('fb-show', visible);
 
     if (visible) {
@@ -1262,11 +1304,173 @@ function visibleItems() {
     return items;
 }
 
+async function saveManualOrder(id, targetId, after) {
+    if (id === targetId) return false;
+    return enqueue(async () => {
+        const index = await loadIndex(initialIndexReadFailed);
+        const moved = index.items.find(item => item.id === id);
+        if (!moved) return false;
+
+        const ordered = index.items.filter(item =>
+            String(item.charName || '未知角色') === String(moved.charName || '未知角色') &&
+            String(item.chatId || '') === String(moved.chatId || '')
+        ).sort(ITEM_SORT_MODES.custom.compare);
+        const from = ordered.indexOf(moved);
+        const target = ordered.findIndex(item => item.id === targetId);
+        if (target < 0) return false;
+        const position = target + Number(after) - Number(from < target);
+        if (position === from) return false;
+
+        ordered.splice(from, 1);
+        ordered.splice(position, 0, moved);
+        const ranks = new Map(ordered.map((item, rank) => [item, rank]));
+        const items = index.items.map(item => ranks.has(item) ? { ...item, manualRank: ranks.get(item) } : item);
+
+        // 保持现有对象引用，以便排队中的标题、标签编辑继续使用最新索引。
+        await saveIndex({ ...index, items });
+        for (const [item, rank] of ranks) item.manualRank = rank;
+        return true;
+    });
+}
+
+function bindItemReorder(list, sort, search) {
+    let drag = null;
+    let frame = 0;
+    let saving = false;
+    const canReorder = () => !saving && sort.value === 'custom' && !search.value.trim();
+
+    function clearTarget() {
+        drag.target?.classList.remove('fb-drop-before', 'fb-drop-after');
+        drag.target = null;
+    }
+
+    function cancel() {
+        if (!drag) return false;
+        cancelAnimationFrame(frame);
+        clearTarget();
+        const { row, handle, pointerId } = drag;
+        drag = null;
+        row.classList.remove('fb-item-moving');
+        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+        return true;
+    }
+
+    function updateTarget() {
+        const listRect = list.getBoundingClientRect();
+        const chatRect = drag.chat.getBoundingClientRect();
+        const { x, y, rows } = drag;
+        clearTarget();
+        if (x < listRect.left || x > listRect.right ||
+            y < Math.max(listRect.top, chatRect.top) || y > Math.min(listRect.bottom, chatRect.bottom)) return;
+
+        const next = rows.find(row => {
+            const rect = row.getBoundingClientRect();
+            return y < rect.top + rect.height / 2;
+        });
+        drag.target = next ?? rows.at(-1);
+        drag.after = !next;
+        if (drag.target !== drag.row) drag.target.classList.add(next ? 'fb-drop-before' : 'fb-drop-after');
+    }
+
+    function autoscroll() {
+        const box = list.getBoundingClientRect();
+        const edge = Math.min(36, box.height / 4);
+        const { x, y } = drag;
+        if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
+            const speed = Math.max(0, y - box.bottom + edge) - Math.max(0, box.top + edge - y);
+            const chat = drag.chat.getBoundingClientRect();
+            const step = Math.max(Math.min(0, chat.top - y + 1),
+                Math.min(speed / 3, Math.max(0, chat.bottom - y - 1)));
+            const offset = list.scrollTop;
+            list.scrollTop += step;
+            if (list.scrollTop !== offset) updateTarget();
+        }
+        frame = requestAnimationFrame(autoscroll);
+    }
+
+    async function applyMove(row, target, after, handle) {
+        saving = true;
+        list.setAttribute('aria-busy', 'true');
+        try {
+            if (await saveManualOrder(row.dataset.id, target.dataset.id, after)) {
+                const scrollTop = list.scrollTop;
+                const restoreFocus = document.activeElement === handle;
+                renderPanel();
+                list.scrollTop = scrollTop;
+                if (restoreFocus) {
+                    const id = CSS.escape(row.dataset.id);
+                    list.querySelector('.fb-item[data-id="' + id + '"] .fb-sort-handle')?.focus({ preventScroll: true });
+                }
+            }
+        } catch (error) {
+            console.error('[' + PLUGIN + ']', error);
+            toastr?.error?.('保存书签顺序失败，请重试');
+        } finally {
+            saving = false;
+            list.removeAttribute('aria-busy');
+        }
+    }
+
+    list.addEventListener('pointerdown', event => {
+        const handle = event.target.closest('.fb-sort-handle');
+        if (!handle || event.button !== 0 || drag || !canReorder()) return;
+        const row = handle.closest('.fb-item');
+        const chat = row.closest('.fb-chat');
+        const rows = [...chat.querySelectorAll(':scope > .fb-item')];
+        drag = { handle, row, chat, rows, pointerId: event.pointerId, startY: event.clientY };
+        handle.setPointerCapture(event.pointerId);
+        event.preventDefault();
+    });
+    list.addEventListener('pointermove', event => {
+        if (drag?.pointerId !== event.pointerId) return;
+        if (!drag.moved && Math.abs(event.clientY - drag.startY) < 4) return;
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+        if (!drag.moved) {
+            drag.moved = true;
+            drag.row.classList.add('fb-item-moving');
+            frame = requestAnimationFrame(autoscroll);
+        }
+        updateTarget();
+    });
+    list.addEventListener('pointerup', event => {
+        if (drag?.pointerId !== event.pointerId) return;
+        if (drag.moved) {
+            drag.x = event.clientX;
+            drag.y = event.clientY;
+            updateTarget();
+        }
+        const { row, target, after, handle } = drag;
+        cancel();
+        if (target && target !== row && canReorder()) void applyMove(row, target, after, handle);
+    });
+    for (const type of ['pointercancel', 'lostpointercapture']) {
+        list.addEventListener(type, event => {
+            if (drag?.pointerId === event.pointerId) cancel();
+        });
+    }
+    list.addEventListener('keydown', event => {
+        const handle = event.target.closest('.fb-sort-handle');
+        if (!handle || !canReorder() || drag || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        event.preventDefault();
+        const row = handle.closest('.fb-item');
+        const after = event.key === 'ArrowDown';
+        const target = after ? row.nextElementSibling : row.previousElementSibling;
+        if (target?.matches('.fb-item')) void applyMove(row, target, after, handle);
+    });
+    window.addEventListener('blur', cancel);
+    return cancel;
+}
+
 function renderPanel() {
     if (!panelEl) return;
+    cancelItemDrag();
     const list = panelEl.querySelector('.fb-list');
     const items = visibleItems();
     const all = indexCache?.items ?? [];
+    const sort = panelEl.querySelector('.fb-sort').value || DEFAULT_ITEM_SORT;
+    const compareItems = ITEM_SORT_MODES[sort].compare;
+    const showHandles = sort === 'custom' && !panelEl.querySelector('.fb-search').value.trim();
 
     panelEl.querySelector('.fb-count').textContent =
         items.length === all.length ? `${all.length} 条` : `${items.length} / ${all.length} 条`;
@@ -1305,14 +1509,18 @@ function renderPanel() {
                     ${isCur ? '' : `<i class="fa-solid fa-arrow-right-to-bracket fb-chat-open" data-chat="${escapeHtml(ch.chatId)}" title="切换到该聊天"></i>`}
                 </div>`;
 
-            for (const i of ch.items.slice().sort((a, b) => (a.floor - b.floor))) {
+            for (const i of ch.items.slice().sort(compareItems)) {
                 const swipe = Number(i.swipeId) > 0
                     ? `<span class="fb-swipe">版本${Number(i.swipeId) + 1}</span>` : '';
                 const title = String(i.title || '').trim();
                 const tags = Array.isArray(i.tags) ? i.tags : [];
                 // 有标题时正文降为副行并收紧行数，避免一条占掉半屏
                 html += `
-                <div class="fb-item" data-id="${escapeAttr(i.id)}">
+                <div class="fb-item${showHandles && ch.items.length > 1 ? ' fb-item-sortable' : ''}" data-id="${escapeAttr(i.id)}">
+                    ${showHandles && ch.items.length > 1 ? `<button type="button" class="fb-sort-handle"
+                        aria-label="调整第 ${Number(i.floor) + 1} 层书签的顺序" title="拖动或按方向键调整顺序">
+                        <i class="fa-solid fa-grip-vertical" aria-hidden="true"></i>
+                    </button>` : ''}
                     <div class="fb-meta">
                         <span class="fb-sender">${escapeHtml(i.sender || '(无名)')}</span>
                         <span class="fb-where">第 ${Number(i.floor) + 1} 层</span>
@@ -2596,6 +2804,7 @@ async function init() {
     document.addEventListener('keydown', e => {
         if (e.key !== 'Escape') return;
         if (viewerEl?.classList.contains('fbv-show')) { closeViewer(); return; }
+        if (cancelItemDrag()) return;
         setPanelVisible(false);
     });
 
