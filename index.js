@@ -1363,13 +1363,20 @@ function bindItemReorder(list, sort, search) {
         if (x < listRect.left || x > listRect.right ||
             y < Math.max(listRect.top, chatRect.top) || y > Math.min(listRect.bottom, chatRect.bottom)) return;
 
-        const next = rows.find(row => {
-            const rect = row.getBoundingClientRect();
-            return y < rect.top + rect.height / 2;
-        });
-        drag.target = next ?? rows.at(-1);
-        drag.after = !next;
-        if (drag.target !== drag.row) drag.target.classList.add(next ? 'fb-drop-before' : 'fb-drop-after');
+        // 用抓住拖柄时的偏移量对齐条目顶部。
+        const draggedTop = y - drag.grabOffsetY;
+        const nextIndex = rows.findIndex(row => draggedTop < row.getBoundingClientRect().top);
+        const gapIndex = nextIndex < 0 ? rows.length : nextIndex;
+        const { sourceIndex } = drag;
+        // 略过仍在原位置的插入点。
+        if (gapIndex === sourceIndex || gapIndex === sourceIndex + 1) return;
+
+        // 向下移动时连到越过的条目底边，向上移动时连到目标条目的顶边。
+        const after = gapIndex > sourceIndex;
+        const target = rows[after ? gapIndex - 1 : gapIndex];
+        drag.target = target;
+        drag.after = after;
+        target.classList.add(after ? 'fb-drop-after' : 'fb-drop-before');
     }
 
     function autoscroll() {
@@ -1417,7 +1424,9 @@ function bindItemReorder(list, sort, search) {
         const row = handle.closest('.fb-item');
         const chat = row.closest('.fb-chat');
         const rows = [...chat.querySelectorAll(':scope > .fb-item')];
-        drag = { handle, row, chat, rows, pointerId: event.pointerId, startY: event.clientY };
+        const sourceIndex = rows.indexOf(row);
+        const grabOffsetY = event.clientY - row.getBoundingClientRect().top;
+        drag = { handle, row, chat, rows, sourceIndex, pointerId: event.pointerId, startY: event.clientY, grabOffsetY };
         handle.setPointerCapture(event.pointerId);
         event.preventDefault();
     });
@@ -1442,7 +1451,7 @@ function bindItemReorder(list, sort, search) {
         }
         const { row, target, after, handle } = drag;
         cancel();
-        if (target && target !== row && canReorder()) void applyMove(row, target, after, handle);
+        if (target && canReorder()) void applyMove(row, target, after, handle);
     });
     for (const type of ['pointercancel', 'lostpointercapture']) {
         list.addEventListener(type, event => {
