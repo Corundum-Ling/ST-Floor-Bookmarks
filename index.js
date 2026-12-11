@@ -2221,6 +2221,9 @@ function placeViewer() {
 function closeViewer() {
     hideMarkBar();
     viewerEl?.classList.remove('fbv-show');
+    // 快照里的 <style> 会作用到整个页面，清掉正文，关掉后不再继续影响酒馆界面。
+    const body = viewerEl?.querySelector('.fbv-body');
+    if (body) body.innerHTML = '';
     viewerFull = null;
     editCtx = null;
 }
