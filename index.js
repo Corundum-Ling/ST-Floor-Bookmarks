@@ -498,8 +498,9 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
 
     try {
         const action = await enqueue(async () => {
-            // QR 首次保存前重试失败的索引读取，避免把临时的空面板当成真实索引。
-            const index = await loadIndex(!toggle && initialIndexReadFailed);
+            // 首次读取失败时 indexCache 只是临时空索引，星标与 QR 两条路径都必须重试，
+            // 否则会把这份空索引写回去，覆盖掉已有的全部收藏。
+            const index = await loadIndex(initialIndexReadFailed);
             const idx = findItem(index.items, chat.chatId, mesid, snap.swipeId);
             if (idx >= 0) {
                 if (!toggle) return 'existing';
@@ -2160,9 +2161,12 @@ async function commitMarks(marks) {
 
 /** 标注跟着正文存在同一条 fb-<id>.json 里，不占索引 */
 async function saveMarks(id, marks) {
-    if (!viewerFull) return;
+    // 入队前把正文定稿：排队期间查看器可能已关闭或切到另一条收藏，
+    // 到时再读 viewerFull 会把空对象或别的收藏的正文写进这个文件。
+    const payload = viewerFull ? { ...viewerFull, marks } : null;
+    if (!payload) return;
     try {
-        await enqueue(() => uploadJson(fileOf(id), { ...viewerFull, marks }));
+        await enqueue(() => uploadJson(fileOf(id), payload));
     } catch (e) {
         console.error(`[${PLUGIN}]`, e);
         toastr?.error?.(`标注保存失败: ${e.message}`);
