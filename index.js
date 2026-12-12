@@ -6,12 +6,12 @@
  *      不含标签体系管理、日程、大纲等重型功能。
  *
  * 适用: SillyTavern 1.18.0
- * 安装: data/default-user/extensions/ST-FloorBookmarks/
+ * 安装: data/default-user/extensions/ST-Floor-Bookmarks/
  *
  * 存储: data/default-user/user/files/fb-*.json
  *       - fb-index.json   轻量索引(元数据)
  *       - fb-<id>.json    单条正文(HTML 快照)
- *       索引与正文分离 → 删单条只删一个文件，不需重写全量。
+ *       取消收藏先写入并回读索引，确认条目已移除后再删除对应正文。
  *
  * 设计要点(参考构画 coordinate 模块的正确做法):
  *  1. 读路径 404 才算空，其他错误一律抛出 —— 绝不拿网络错误当空数据覆盖旧收藏
@@ -65,16 +65,16 @@ const CTX_TIMEOUT_MS = 30000;
 let panelEl = null;
 let shortcut = null;
 let indexCache = null;      // { version, items: [] }
-let initialIndexReadFailed = false;
 let writeQueue = Promise.resolve();
+const pendingEdits = new Map();
 let ctxReady = false;
 let cancelItemDrag = () => false;
 
-// 面板里被用户折叠起来的聊天（存 chatId）。只活在内存里：
+// 面板里被用户折叠起来的聊天。只活在内存里：
 // 要解决的是「收藏多的时候翻不动」，重开面板恢复展开不算问题。
 const collapsedChats = new Set();
 
-// 查看器里正在编辑的条目：{ id, tags: [] }
+// 查看器编辑状态与打开时的已保存值
 let editCtx = null;
 // 上一次渲染的「已有标签」列表，供点击时按下标取回（避免把中文塞进 data-*）
 let editPoolTags = [];
@@ -130,12 +130,16 @@ async function uploadJson(name, value) {
         body: JSON.stringify({ name, data: toBase64(JSON.stringify(value)) }),
     });
     if (!res.ok) throw new Error(`写入 ${name} 失败: HTTP ${res.status}`);
-    return (await res.json()).path;
+    const { path } = await res.json();
+    if (typeof path !== 'string' || path.split('/').pop() !== name) {
+        throw new Error(`无法确认 ${name} 已写入，请刷新后核对`);
+    }
+    return path;
 }
 
 /** 返回 { missing, value }。只有 404 算 missing，其他错误抛出。 */
 async function readJson(name) {
-    const res = await fetch(fileUrl(name), { method: 'GET', cache: 'no-cache', headers: headers() });
+    const res = await fetch(fileUrl(name), { method: 'GET', cache: 'no-store', headers: headers() });
     if (res.status === 404) return { missing: true, value: null };
     if (!res.ok) throw new Error(`读取 ${name} 失败: HTTP ${res.status}`);
     try {
@@ -154,11 +158,23 @@ async function deleteFile(name) {
     if (!res.ok && res.status !== 404) throw new Error(`删除 ${name} 失败: HTTP ${res.status}`);
 }
 
-/** 串行化写操作，避免并发互相覆盖 */
+/** 页面内串行执行。支持 Web Locks 时，同源标签页也共用一把锁，覆盖整个读改写过程。 */
 function enqueue(task) {
-    const next = writeQueue.then(task, task);
+    const next = writeQueue.then(() => navigator.locks
+        ? navigator.locks.request('st-floor-bookmarks:files', () => task())
+        : task());
     writeQueue = next.catch(() => {});
     return next;
+}
+
+/** 重开同一条时等它的编辑落盘，查看其他条目不必等待。 */
+function trackEdit(id, promise) {
+    const done = promise.catch(() => {});
+    pendingEdits.set(id, done);
+    done.then(() => {
+        if (pendingEdits.get(id) === done) pendingEdits.delete(id);
+    });
+    return promise;
 }
 
 // ── 索引 ──────────────────────────────────────────
@@ -186,10 +202,20 @@ function normTags(raw) {
 
 function normalizeIndex(raw) {
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return null;
+    if (raw.version != null && Number(raw.version) !== SCHEMA_VERSION) return null;
+    // 不静默丢弃异常条目。正文文件名必须唯一，且不能和 fb-index.json 重合。
+    const names = new Set([INDEX_FILE]);
+    for (const item of raw.items) {
+        if (typeof item?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(item.id)) return null;
+        const name = fileOf(item.id).toLowerCase();
+        if (names.has(name)) return null;
+        names.add(name);
+    }
     return {
-        version: Number(raw.version) || SCHEMA_VERSION,
-        items: raw.items.filter(i => i && typeof i === 'object' && i.id).map(i => healMeta({
-            id: String(i.id),
+        ...raw,
+        version: SCHEMA_VERSION,
+        items: raw.items.map(i => healMeta({
+            ...i,
             chatId: i.chatId ?? null,
             chatIdHash: i.chatIdHash ?? null,
             chatName: String(i.chatName || ''),
@@ -201,29 +227,57 @@ function normalizeIndex(raw) {
             sender: String(i.sender || ''),
             preview: String(i.preview || ''),
             ts: Number(i.ts) || 0,
-            ...(Number.isSafeInteger(i.manualRank) ? { manualRank: i.manualRank } : {}),
+            manualRank: Number.isSafeInteger(i.manualRank) ? i.manualRank : undefined,
             title: String(i.title || '').trim().slice(0, MAX_TITLE_LEN),
             tags: normTags(i.tags),
         })),
     };
 }
 
-async function loadIndex(force = false) {
-    if (indexCache && !force) return indexCache;
+async function loadIndex() {
     const result = await readJson(INDEX_FILE);
+    if (result.missing && indexCache?.items.length) throw new Error('原有索引无法找到，已停止写入');
     const next = result.missing ? emptyIndex() : normalizeIndex(result.value);
-    if (!next) throw new Error('索引文件结构损坏，已中止以免覆盖');
+    if (!next) throw new Error('索引格式异常或版本不支持，已停止写入');
     indexCache = next;
-    initialIndexReadFailed = false;
     return indexCache;
 }
 
-function saveIndex(index = indexCache) {
-    return uploadJson(INDEX_FILE, index);
+/** 缓存只用于展示。所有改动都基于锁内重读的索引，上传成功后才替换缓存。 */
+function changeIndex(change) {
+    return enqueue(async () => {
+        const index = await loadIndex();
+        try {
+            return await change(index);
+        } finally {
+            refreshStars();
+            renderPanel();
+        }
+    });
+}
+
+async function saveIndex(index) {
+    await uploadJson(INDEX_FILE, index);
+    indexCache = index;
+}
+
+async function removeFromIndex(index, id) {
+    if (!index.items.some(item => item.id === id)) return 'changed';
+    await uploadJson(INDEX_FILE, { ...index, items: index.items.filter(item => item.id !== id) });
+    // 其他设备可能同时改写索引，删除正文前确认它已不再被引用。
+    const latest = await loadIndex();
+    if (latest.items.some(item => item.id === id)) throw new Error('索引仍包含该收藏，已保留正文');
+    try {
+        await deleteFile(fileOf(id));
+    } catch (e) {
+        console.error(`[${PLUGIN}]`, e);
+        return 'cleanupFailed';
+    }
+    return 'removed';
 }
 
 function fileOf(id) {
-    return `${FILE_PREFIX}${String(id).replace(/[^a-zA-Z0-9_-]/g, '')}.json`;
+    return `${FILE_PREFIX}${id}.json`;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -249,7 +303,7 @@ function currentChat() {
     if (!c) return null;
     const isGroup = c.groupId !== undefined && c.groupId !== null && c.groupId !== '';
     const charName = isGroup
-        ? (c.groups?.[c.groupId]?.name || '')
+        ? (c.groups?.find?.(g => String(g.id) === String(c.groupId))?.name || c.groups?.[c.groupId]?.name || '')
         : (c.name2 || c.characterName || c.characters?.[c.characterId]?.name || '');
     const chatId = c.chatId || '';
     const rawCharId = c.characterId;
@@ -258,7 +312,8 @@ function currentChat() {
         chatIdHash: chatId ? strHash(chatId) : null,
         chatName: deriveChatName(chatId, charName),
         charName: charName || '未知角色',
-        // 只用来判断「是不是同一张角色卡」，切换聊天要靠它兜底校验
+        avatar: isGroup ? null : c.characters?.[rawCharId]?.avatar ?? null,
+        groupId: isGroup ? String(c.groupId) : null,
         charId: isGroup || rawCharId === undefined || rawCharId === null ? null : String(rawCharId),
         isGroup,
     };
@@ -468,22 +523,27 @@ function captureFloor(mesid) {
 //  收藏操作
 // ═══════════════════════════════════════════════════════════════
 
-function findItem(items, chatId, floor, swipeId) {
-    return items.findIndex(i =>
-        String(i.chatId) === String(chatId) &&
+// 不同角色可以有同名聊天。角色列表序号会变，新收藏优先按角色卡文件名识别。
+function sameOwner(a, b) {
+    if (!a || !b || !!a.isGroup !== !!b.isGroup) return false;
+    if (a.isGroup && a.groupId && b.groupId) return String(a.groupId) === String(b.groupId);
+    if (a.avatar && b.avatar) return a.avatar === b.avatar;
+    return a.charName === b.charName && (a.charId == null || b.charId == null || a.charId === b.charId);
+}
+
+function sameChat(a, b) {
+    return !!b?.chatId && sameOwner(a, b) && String(a.chatId) === String(b.chatId);
+}
+
+function findItem(items, chat, floor, swipeId) {
+    return items.find(i =>
+        sameChat(i, chat) &&
         Number(i.floor) === Number(floor) &&
         Number(i.swipeId) === Number(swipeId)
     );
 }
 
-/** 当前层是否已收藏（同层同 swipe 版本才算） */
-function isBookmarked(chatId, floor, swipeId) {
-    const items = indexCache?.items;
-    if (!items) return false;
-    return findItem(items, chatId, floor, swipeId) >= 0;
-}
-
-async function updateFloorBookmark(mesid, { toggle = false } = {}) {
+async function updateFloorBookmark(mesid, { removeId } = {}) {
     const chat = currentChat();
     if (!chat || !chat.chatId) {
         toastr?.warning?.('当前没有打开的聊天');
@@ -497,18 +557,14 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
     }
 
     try {
-        const action = await enqueue(async () => {
-            // 首次读取失败时 indexCache 只是临时空索引，星标与 QR 两条路径都必须重试，
-            // 否则会把这份空索引写回去，覆盖掉已有的全部收藏。
-            const index = await loadIndex(initialIndexReadFailed);
-            const idx = findItem(index.items, chat.chatId, mesid, snap.swipeId);
-            if (idx >= 0) {
-                if (!toggle) return 'existing';
-                await deleteFile(fileOf(index.items[idx].id));
-                index.items.splice(idx, 1);
-                await saveIndex();
-                return 'removed';
+        const action = await changeIndex(async index => {
+            const existing = findItem(index.items, chat, mesid, snap.swipeId);
+            // 灰星和 QR 只收藏。亮星只允许取消点击时显示的那条，防止排队或重读后误删。
+            if (removeId) {
+                if (existing?.id !== removeId) return 'changed';
+                return removeFromIndex(index, removeId);
             }
+            if (existing) return 'existing';
 
             const id = globalThis.crypto?.randomUUID?.() ||
                 `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
@@ -520,6 +576,8 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
                 chatName: chat.chatName,
                 charName: chat.charName,
                 charId: chat.charId,
+                avatar: chat.avatar,
+                groupId: chat.groupId,
                 isGroup: chat.isGroup,
                 floor: mesid,
                 swipeId: snap.swipeId,
@@ -530,12 +588,12 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
                 tags: [],
             };
 
-            // 旧书签没有手动位置，从楼层号起排。新书签排在现有位置之前。
-            const manualRank = index.items.reduce((min, item) => Math.min(min, item.manualRank ?? 0), 0) - 1;
-            const item = { ...meta, manualRank };
             await uploadJson(fileOf(id), { ...meta, html: snap.html });
-            await saveIndex({ ...index, items: [...index.items, item] });
-            index.items.push(item);
+            // 大图上传期间，其他设备可能已更新索引。保留这段时间内完成的改动。
+            const latest = await loadIndex();
+            if (findItem(latest.items, chat, mesid, snap.swipeId)) return 'existing';
+            const manualRank = latest.items.reduce((min, item) => Math.min(min, item.manualRank ?? 0), 0) - 1;
+            await saveIndex({ ...latest, items: [...latest.items, { ...meta, manualRank }] });
             return 'added';
         });
 
@@ -544,10 +602,9 @@ async function updateFloorBookmark(mesid, { toggle = false } = {}) {
             return;
         }
 
-        const star = document.querySelector(`#chat > .mes[mesid="${mesid}"] .fb-star`);
-        if (star) syncStar(star, mesid);
-        renderPanel();
-        if (action === 'added') toastr?.success?.(`已收藏第 ${mesid + 1} 层`);
+        if (action === 'cleanupFailed') toastr?.warning?.('已取消收藏，但未能确认正文文件已删除');
+        else if (action === 'changed') toastr?.info?.('收藏状态已变化，请核对后重试');
+        else if (action === 'added') toastr?.success?.(`已收藏第 ${mesid + 1} 层`);
         else toastr?.info?.(`已取消收藏第 ${mesid + 1} 层`);
     } catch (e) {
         console.error(`[${PLUGIN}]`, e);
@@ -622,14 +679,15 @@ function injectOne(mesEl) {
     const btn = document.createElement('div');
     btn.className = 'mes_button fb-star fa-solid fa-bookmark';
     btn.title = '收藏本层（楼层书签）';
-    btn.dataset.mesid = String(mesid);
 
     syncStar(btn, mesid);
 
     btn.addEventListener('click', e => {
         e.stopPropagation();
         e.preventDefault();
-        updateFloorBookmark(Number(btn.dataset.mesid), { toggle: true });
+        // 删楼后酒馆会复用按钮，只更新外层消息的楼层号。
+        const floor = Number(btn.closest('.mes[mesid]')?.getAttribute('mesid'));
+        if (Number.isFinite(floor)) updateFloorBookmark(floor, { removeId: btn.dataset.bookmarkId });
     });
 
     holder.appendChild(btn);
@@ -651,24 +709,25 @@ function injectAll() {
     document.querySelectorAll('#chat > .mes[mesid]').forEach(injectOne);
 }
 
-/** 按当前收藏状态刷新单个星标外观（只改 class，不动 DOM 结构） */
+/** 星标状态和取消目标一起刷新，不动 DOM 结构。 */
 function syncStar(btn, mesid) {
     const chat = currentChat();
     const m = ctx()?.chat?.[mesid];
     if (!chat?.chatId || !m) return;
-    const on = isBookmarked(chat.chatId, mesid, m.swipe_id ?? 0);
-    btn.classList.toggle('fb-on', on);
+    const items = indexCache?.items ?? [];
+    const item = findItem(items, chat, mesid, m.swipe_id ?? 0);
+    btn.dataset.bookmarkId = item?.id ?? '';
+    btn.classList.toggle('fb-on', !!item);
 }
 
 /**
  * 刷新所有已存在星标的状态。
- * 只遍历 DOM 里已有的 .fb-star 并改 class —— 不删除、不重建、不产生 DOM 增删。
- * 这是修复「观察者反馈循环」的核心：改 class 不触发 childList 类观察者。
+ * 只更新已有按钮的属性，不触发 childList 类观察者。
  */
 function refreshStars() {
     document.querySelectorAll('#chat > .mes[mesid] .fb-star')
         .forEach(btn => {
-            const mesid = Number(btn.dataset.mesid);
+            const mesid = Number(btn.closest('.mes[mesid]')?.getAttribute('mesid'));
             if (Number.isFinite(mesid)) syncStar(btn, mesid);
         });
 }
@@ -747,7 +806,7 @@ function buildPanel() {
 
     panelEl.querySelector('.fb-reload').addEventListener('click', async () => {
         try {
-            await enqueue(() => loadIndex(true));
+            await enqueue(loadIndex);
             renderPanel();
             refreshStars();
             toastr?.info?.('已重新载入');
@@ -1229,15 +1288,16 @@ function debounce(fn, ms) {
  * 把人现在待着的地方顶到最上面，才不用在一堆近似名字里找。
  */
 function groupItems(items, cur) {
-    const byChar = new Map();
+    const groups = [];
 
     for (const it of items) {
-        const charKey = String(it.charName || '未知角色');
-        if (!byChar.has(charKey)) {
-            byChar.set(charKey, { charName: charKey, charId: it.charId || null, chats: new Map(), total: 0 });
+        let g = groups.find(group => sameOwner(group.owner, it));
+        if (!g) {
+            g = { owner: it, charName: it.charName || '未知角色', chats: new Map(), total: 0 };
+            groups.push(g);
+        } else if (!g.owner.avatar && it.avatar) {
+            g.owner = it;
         }
-        const g = byChar.get(charKey);
-        if (!g.charId && it.charId) g.charId = it.charId;
         const chatKey = String(it.chatId || '');
         if (!g.chats.has(chatKey)) {
             g.chats.set(chatKey, { chatId: chatKey, chatName: it.chatName || '未命名聊天', items: [] });
@@ -1247,15 +1307,10 @@ function groupItems(items, cur) {
     }
 
     const lastTs = c => Math.max(...c.items.map(i => i.ts || 0));
-    const isCurChat = c => !!cur?.chatId && String(c.chatId) === String(cur.chatId);
-    // 旧收藏没有 charId，只能退回名字比较
-    const isCurChar = g => {
-        if (!cur) return false;
-        if (cur.charId && g.charId) return String(cur.charId) === String(g.charId);
-        return String(cur.charName) === String(g.charName);
-    };
+    const isCurChat = c => sameChat(c.items[0], cur);
+    const isCurChar = g => sameOwner(g.owner, cur);
 
-    return [...byChar.values()].map(g => ({
+    return groups.map(g => ({
         ...g,
         chats: [...g.chats.values()].sort((a, b) => {
             const ca = isCurChat(a) ? 1 : 0;
@@ -1283,11 +1338,11 @@ function visibleItems() {
 
     if (mode === 'current') {
         items = chat?.chatId
-            ? items.filter(i => String(i.chatId) === String(chat.chatId))
+            ? items.filter(i => sameChat(i, chat))
             : [];
     } else if (mode === 'other') {
         items = chat?.chatId
-            ? items.filter(i => String(i.chatId) !== String(chat.chatId))
+            ? items.filter(i => !sameChat(i, chat))
             : items;
     }
 
@@ -1307,15 +1362,11 @@ function visibleItems() {
 
 async function saveManualOrder(id, targetId, after) {
     if (id === targetId) return false;
-    return enqueue(async () => {
-        const index = await loadIndex(initialIndexReadFailed);
+    return changeIndex(async index => {
         const moved = index.items.find(item => item.id === id);
         if (!moved) return false;
 
-        const ordered = index.items.filter(item =>
-            String(item.charName || '未知角色') === String(moved.charName || '未知角色') &&
-            String(item.chatId || '') === String(moved.chatId || '')
-        ).sort(ITEM_SORT_MODES.custom.compare);
+        const ordered = index.items.filter(item => sameChat(item, moved)).sort(ITEM_SORT_MODES.custom.compare);
         const from = ordered.indexOf(moved);
         const target = ordered.findIndex(item => item.id === targetId);
         if (target < 0) return false;
@@ -1327,9 +1378,7 @@ async function saveManualOrder(id, targetId, after) {
         const ranks = new Map(ordered.map((item, rank) => [item, rank]));
         const items = index.items.map(item => ranks.has(item) ? { ...item, manualRank: ranks.get(item) } : item);
 
-        // 保持现有对象引用，以便排队中的标题、标签编辑继续使用最新索引。
         await saveIndex({ ...index, items });
-        for (const [item, rank] of ranks) item.manualRank = rank;
         return true;
     });
 }
@@ -1400,10 +1449,9 @@ function bindItemReorder(list, sort, search) {
         saving = true;
         list.setAttribute('aria-busy', 'true');
         try {
+            const scrollTop = list.scrollTop;
+            const restoreFocus = document.activeElement === handle;
             if (await saveManualOrder(row.dataset.id, target.dataset.id, after)) {
-                const scrollTop = list.scrollTop;
-                const restoreFocus = document.activeElement === handle;
-                renderPanel();
                 list.scrollTop = scrollTop;
                 if (restoreFocus) {
                     const id = CSS.escape(row.dataset.id);
@@ -1507,16 +1555,17 @@ function renderPanel() {
             <div class="fb-group-body">`;
 
         for (const ch of g.chats) {
-            const isCur = cur?.chatId && String(ch.chatId) === String(cur.chatId);
-            const isCollapsed = collapsedChats.has(String(ch.chatId));
+            const isCur = sameChat(ch.items[0], cur);
+            const key = JSON.stringify([g.owner.avatar || g.owner.groupId || g.charName, ch.chatId]);
+            const isCollapsed = collapsedChats.has(key);
             html += `<div class="fb-chat${isCur ? ' fb-chat-cur' : ''}${isCollapsed ? ' fb-ccollapsed' : ''}">
-                <div class="fb-chat-head" data-chat="${escapeHtml(ch.chatId)}" title="点击折叠/展开这个聊天">
+                <div class="fb-chat-head" data-chat="${escapeHtml(ch.chatId)}" data-key="${escapeHtml(key)}" title="点击折叠/展开这个聊天">
                     <i class="fa-solid fa-chevron-down fb-caret"></i>
                     <i class="fa-solid fa-comments fb-chicon"></i>
                     <span class="fb-chname">${escapeHtml(ch.chatName)}</span>
                     ${isCur ? '<span class="fb-cur-tag">当前</span>' : ''}
                     <span class="fb-chcount">${ch.items.length}</span>
-                    ${isCur ? '' : `<i class="fa-solid fa-arrow-right-to-bracket fb-chat-open" data-chat="${escapeHtml(ch.chatId)}" title="切换到该聊天"></i>`}
+                    ${isCur ? '' : `<i class="fa-solid fa-arrow-right-to-bracket fb-chat-open" data-bookmark-id="${escapeAttr(ch.items[0].id)}" title="切换到该聊天"></i>`}
                 </div>`;
 
             for (const i of ch.items.slice().sort(compareItems)) {
@@ -1571,7 +1620,7 @@ function renderPanel() {
     list.querySelectorAll('.fb-chat-head').forEach(h => {
         h.addEventListener('click', e => {
             if (e.target.closest('.fb-chat-open')) return;   // 箭头自己处理
-            const cid = h.dataset.chat;
+            const cid = h.dataset.key;
             const box = h.closest('.fb-chat');
             if (collapsedChats.has(cid)) {
                 collapsedChats.delete(cid);
@@ -1587,8 +1636,7 @@ function renderPanel() {
     list.querySelectorAll('.fb-chat-open').forEach(btn => {
         btn.addEventListener('click', async e => {
             e.stopPropagation();
-            const chatId = btn.dataset.chat;
-            const item = (indexCache?.items || []).find(i => String(i.chatId) === String(chatId));
+            const item = indexCache?.items.find(i => i.id === btn.dataset.bookmarkId);
             if (!item) return;
             const sw = await switchChat(item);
             if (!sw.ok) {
@@ -1653,6 +1701,7 @@ function formatTime(ts) {
 let viewerEl = null;
 // 查看器当前打开的完整收藏（含 html / marks），划重点要读它也要写回它
 let viewerFull = null;
+let viewerRequest = 0;
 // 每条收藏的正文缺失时用来兜底显示的预览文本
 let viewerEmptyText = '';
 // 划重点浮条与当前选区（offsets 以 .fbv-body 的 textContent 为基准）
@@ -1676,11 +1725,11 @@ let menuEl = null;
  * @param {boolean} focusEdit 是否直接把光标放进标题框（面板铅笔按钮用）
  */
 async function viewFull(id, focusEdit = false) {
-    const meta = indexCache?.items.find(i => i.id === id);
-    if (!meta) return;
-
+    const request = ++viewerRequest;
     let full = null;
     try {
+        await pendingEdits.get(id);
+        if (request !== viewerRequest) return;
         const r = await readJson(fileOf(id));
         full = r.missing ? null : r.value;
     } catch (e) {
@@ -1688,6 +1737,8 @@ async function viewFull(id, focusEdit = false) {
         return;
     }
 
+    const meta = indexCache?.items.find(i => i.id === id);
+    if (!meta || request !== viewerRequest) return;
     if (!viewerEl) {
         viewerEl = document.createElement('div');
         viewerEl.id = 'fb-viewer';
@@ -1718,7 +1769,10 @@ async function viewFull(id, focusEdit = false) {
     }
 
     // ── 每次打开都要按当前条目重置编辑状态 ──
-    editCtx = { id, tags: [...(meta.tags || [])] };
+    editCtx = {
+        id, title: meta.title, tags: [...meta.tags],
+        saved: { title: meta.title, tags: meta.tags, marks: full?.marks ?? [] },
+    };
     viewerFull = full;
     viewerEmptyText = meta.preview || '(内容为空)';
     markSel = null;
@@ -1784,15 +1838,32 @@ function renderEditTags() {
         : '输入标签后回车，或点下方已有标签';
 }
 
-/** 把改动写进内存索引并落盘，随后刷新面板。失败要能看见，不能静默。 */
-async function commitEdit(patch) {
-    const item = indexCache?.items.find(i => i.id === editCtx?.id);
-    if (!item) return;
-    Object.assign(item, patch);
+/** 只修改本次编辑的字段，不用刷新前的旧对象回写整个索引。 */
+async function commitEdit(field, value) {
+    const session = editCtx;
     try {
-        await enqueue(() => saveIndex());
-        renderPanel();
+        await trackEdit(session.id, changeIndex(async index => {
+            const item = index.items.find(i => i.id === session.id);
+            if (!item) throw new Error('该收藏已不存在');
+            if (JSON.stringify(item[field]) === JSON.stringify(value)) {
+                session.saved[field] = value;
+                return;
+            }
+            if (JSON.stringify(item[field]) !== JSON.stringify(session.saved[field])) {
+                throw new Error('其他页面已修改此字段，请重新打开收藏后再编辑');
+            }
+            const items = index.items.map(i => i === item ? { ...item, [field]: value } : i);
+            await saveIndex({ ...index, items });
+            session.saved[field] = value;
+        }));
     } catch (e) {
+        if (editCtx === session && JSON.stringify(session[field]) === JSON.stringify(value)) {
+            if (field === 'title') session.title = session.saved.title;
+            else {
+                session.tags = [...session.saved.tags];
+                renderEditTags();
+            }
+        }
         console.error(`[${PLUGIN}]`, e);
         toastr?.error?.(`保存失败: ${e.message}`);
     }
@@ -1808,14 +1879,14 @@ function addTag(raw) {
     }
     editCtx.tags.push(v);
     renderEditTags();
-    commitEdit({ tags: [...editCtx.tags] });
+    commitEdit('tags', [...editCtx.tags]);
 }
 
 function removeTag(tag) {
     if (!editCtx) return;
     editCtx.tags = editCtx.tags.filter(t => t !== tag);
     renderEditTags();
-    commitEdit({ tags: [...editCtx.tags] });
+    commitEdit('tags', [...editCtx.tags]);
 }
 
 function bindEditHandlers() {
@@ -1825,10 +1896,10 @@ function bindEditHandlers() {
     // 标题：回车或失焦时保存
     const saveTitle = () => {
         if (!editCtx) return;
-        const item = indexCache?.items.find(i => i.id === editCtx.id);
         const v = String(titleIn.value || '').trim().slice(0, MAX_TITLE_LEN);
-        if (item && v === String(item.title || '')) return;
-        commitEdit({ title: v });
+        if (v === editCtx.title) return;
+        editCtx.title = v;
+        commitEdit('title', v);
     };
     titleIn.addEventListener('change', saveTitle);
     titleIn.addEventListener('blur', saveTitle);
@@ -2152,22 +2223,29 @@ function clearMarks() {
 
 async function commitMarks(marks) {
     if (!editCtx || !viewerFull) return;
+    const session = editCtx;
+    const { id } = session;
+    const html = viewerFull.html;
     viewerFull.marks = marks;
     renderViewerBody();
     hideMarkBar();
     window.getSelection()?.removeAllRanges?.();
-    await saveMarks(editCtx.id, marks);
-}
-
-/** 标注跟着正文存在同一条 fb-<id>.json 里，不占索引 */
-async function saveMarks(id, marks) {
-    // 入队前把正文定稿：排队期间查看器可能已关闭或切到另一条收藏，
-    // 到时再读 viewerFull 会把空对象或别的收藏的正文写进这个文件。
-    const payload = viewerFull ? { ...viewerFull, marks } : null;
-    if (!payload) return;
     try {
-        await enqueue(() => uploadJson(fileOf(id), payload));
+        await trackEdit(id, enqueue(async () => {
+            // 只把标注写到同一份正文上。其他页面已有新标注时保留服务端版本。
+            const { value } = await readJson(fileOf(id));
+            if (!value || value.id !== id || value.html !== html ||
+                JSON.stringify(value.marks ?? []) !== JSON.stringify(session.saved.marks)) {
+                throw new Error('正文或标注已变化，请重新打开收藏后再编辑');
+            }
+            await uploadJson(fileOf(id), { ...value, marks });
+            session.saved.marks = marks;
+        }));
     } catch (e) {
+        if (editCtx === session && viewerFull?.marks === marks) {
+            viewerFull.marks = session.saved.marks;
+            renderViewerBody();
+        }
         console.error(`[${PLUGIN}]`, e);
         toastr?.error?.(`标注保存失败: ${e.message}`);
     }
@@ -2219,6 +2297,7 @@ function placeViewer() {
 }
 
 function closeViewer() {
+    viewerRequest++;
     hideMarkBar();
     viewerEl?.classList.remove('fbv-show');
     // 快照里的 <style> 会作用到整个页面，清掉正文，关掉后不再继续影响酒馆界面。
@@ -2554,17 +2633,13 @@ async function switchChat(item) {
     const c = ctx();
     const chat = currentChat();
     if (!c || !item?.chatId) return { ok: false, reason: '找不到这条收藏所属的聊天' };
-    if (String(item.chatId) === String(chat?.chatId)) return { ok: true };
+    if (sameChat(item, chat)) return { ok: true };
 
     if (item.isGroup || chat?.isGroup) {
         return { ok: false, reason: '群聊的收藏暂不支持前往' };
     }
 
-    // 旧收藏没有 charId，退回角色名比较
-    const sameChar = item.charId && chat?.charId
-        ? String(item.charId) === String(chat.charId)
-        : String(item.charName) === String(chat?.charName);
-    if (!sameChar) {
+    if (!sameOwner(item, chat)) {
         return { ok: false, reason: `该收藏属于「${item.charName}」，请先切到那张角色卡` };
     }
 
@@ -2664,8 +2739,7 @@ async function gotoFloor(id) {
     if (!item) return;
 
     const chat = currentChat();
-    const same = !!chat?.chatId && String(item.chatId) === String(chat.chatId);
-    if (!same) {
+    if (!sameChat(item, chat)) {
         const sw = await switchChat(item);
         if (!sw.ok) {
             toastr?.warning?.(sw.reason);
@@ -2765,14 +2839,10 @@ async function removeItem(id) {
     if (!confirm(`删除第 ${Number(item.floor) + 1} 层的收藏？`)) return;
 
     try {
-        await enqueue(async () => {
-            await deleteFile(fileOf(id));
-            indexCache.items = indexCache.items.filter(i => i.id !== id);
-            await saveIndex();
-        });
-        renderPanel();
-        refreshStars();
-        toastr?.info?.('已删除');
+        const action = await changeIndex(index => removeFromIndex(index, id));
+        if (action === 'cleanupFailed') toastr?.warning?.('已取消收藏，但未能确认正文文件已删除');
+        else if (action === 'changed') toastr?.info?.('该收藏已不存在');
+        else toastr?.info?.('已删除');
     } catch (e) {
         toastr?.error?.(e.message);
     }
@@ -2810,7 +2880,6 @@ async function init() {
         console.error(`[${PLUGIN}] 载入索引失败:`, e);
         toastr?.error?.('楼层书签: 载入失败，请检查控制台');
         indexCache = emptyIndex();
-        initialIndexReadFailed = true;
     }
 
     buildPanel();
@@ -2872,7 +2941,7 @@ async function init() {
     c.eventSource.on(c.event_types.USER_MESSAGE_RENDERED, onOneRendered);
     c.eventSource.on(c.event_types.CHARACTER_MESSAGE_RENDERED, onOneRendered);
 
-    // 切 swipe / 重新生成：只刷新 class，不重建 DOM
+    // 切 swipe / 重新生成：只刷新星标状态，不重建 DOM
     c.eventSource.on(c.event_types.MESSAGE_SWIPED, () => {
         requestAnimationFrame(refreshStars);
     });
@@ -2897,7 +2966,7 @@ async function init() {
     // 调试接口
     window.__fb = {
         items: () => indexCache?.items ?? [],
-        reload: async () => { await enqueue(() => loadIndex(true)); renderPanel(); injectAll(); refreshStars(); },
+        reload: async () => { await enqueue(loadIndex); renderPanel(); injectAll(); refreshStars(); },
         files: () => [INDEX_FILE, ...(indexCache?.items ?? []).map(i => fileOf(i.id))],
         // 性能诊断：打开一个大聊天后看 scans / injected 两个数字
         stats: () => ({ ...stats, domMes: document.querySelectorAll('#chat > .mes[mesid]').length }),
